@@ -1,0 +1,14 @@
+# IDEs
+.idea/
+.vscode/
+.env
+/bin/
+*.exe
+*.test
+*.out
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+*.parquet
