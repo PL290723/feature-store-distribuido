@@ -1,0 +1,131 @@
+name: feature-store
+
+networks:
+  fs-net:
+    driver: bridge
+
+volumes:
+  redpanda-data:
+  valkey-data:
+  postgres-data:
+  minio-data:
+
+services:
+  #Broker de streaming (API Kafka)
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    container_name: fs-redpanda
+    command:
+      - redpanda
+      - start
+      - --mode dev-container
+      - --smp 1
+      - --memory 512M
+      - --reserve-memory 0M
+      # internal: lo usan otros contenedores; external: lo usan los workers en Windows
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --default-log-level=warn
+    ports:
+      - "19092:19092"   # Kafka API (desde el host)
+      - "9644:9644"     # Admin API
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    mem_limit: 768m
+    networks: [fs-net]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # Crea los tópicos una sola vez y termina
+  redpanda-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.1
+    container_name: fs-redpanda-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        rpk topic create raw-events computed-features -p 3 -r 1 -X brokers=redpanda:9092 || true
+        rpk topic list -X brokers=redpanda:9092
+    networks: [fs-net]
+    restart: "no"
+
+  # Online Store
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: fs-valkey
+    command:
+      - valkey-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - valkey-data:/data
+    mem_limit: 320m
+    networks: [fs-net]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  #Feature Registry
+  postgres:
+    image: postgres:16-alpine
+    container_name: fs-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-feature_store}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-feature_store}
+      POSTGRES_DB: ${POSTGRES_DB:-feature_registry}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Los .sql de migrations/ se ejecutan solo la primera vez (volumen vacío)
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    mem_limit: 256m
+    networks: [fs-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Offline Store (S3 local)
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: fs-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # Consola web
+    volumes:
+      - minio-data:/data
+    mem_limit: 384m
+    networks: [fs-net]
+
+  # Crea los buckets; reintenta hasta que MinIO acepte conexiones
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest
+    container_name: fs-minio-init
+    depends_on: [minio]
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minioadmin}:${MINIO_ROOT_PASSWORD:-minioadmin123}@minio:9000
+    command: ["mb", "--ignore-existing", "local/offline-store", "local/datasets"]
+    networks: [fs-net]
+    restart: on-failure
